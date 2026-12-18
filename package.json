@@ -1,0 +1,63 @@
+{
+  "name": "@valun/x402",
+  "version": "1.2.0",
+  "description": "Zero-dependency TypeScript/ESM SDK for x402 V2 valun-netted payments, local runtime proxy MCP 2026-07-28, and ERC-8004 proof verification.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "sideEffects": false,
+  "main": "./src/index.mjs",
+  "types": "./src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.d.ts",
+      "import": "./src/index.mjs",
+      "default": "./src/index.mjs"
+    },
+    "./client": {
+      "types": "./src/client.d.ts",
+      "import": "./src/client.mjs",
+      "default": "./src/client.mjs"
+    },
+    "./server": {
+      "types": "./src/server.d.ts",
+      "import": "./src/server.mjs",
+      "default": "./src/server.mjs"
+    },
+    "./proxy": {
+      "types": "./src/proxy_client.d.ts",
+      "import": "./src/proxy_client.mjs",
+      "default": "./src/proxy_client.mjs"
+    },
+    "./erc8004": {
+      "types": "./src/erc8004.d.ts",
+      "import": "./src/erc8004.mjs",
+      "default": "./src/erc8004.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "README.md",
+    "tsconfig.json"
+  ],
+  "scripts": {
+    "test": "node --test tests/interop.test.mjs",
+    "test:interop": "node --test tests/interop.test.mjs",
+    "check:syntax": "node --check src/index.mjs src/client.mjs src/server.mjs src/x402.mjs src/proxy_client.mjs src/erc8004.mjs src/crypto.mjs tests/interop.test.mjs"
+  },
+  "keywords": [
+    "x402",
+    "erc-8004",
+    "mcp",
+    "ai-agents",
+    "agentkit",
+    "micropayments",
+    "valun",
+    "zero-dependency"
+  ],
+  "dependencies": {},
+  "devDependencies": {}
+}
