@@ -407,6 +407,29 @@ test("Test 1d: createValunMiddleware emits PAYMENT-RESPONSE on 201 and on error 
     const mRes = await fetch(`${srv.baseUrl}/v1/create`, { method: "DELETE" });
     assert.equal(mRes.status, 405);
     assert.ok(mRes.headers.get(HEADER_PAYMENT_RESPONSE));
+
+    // Default mandate breach predicate unconditionally enforces 1 <= voucher.seq <= 4 (even without ap2Mandate)
+    for (const badSeq of [0, 5]) {
+      const challengeRes = await fetch(`${srv.baseUrl}/v1/create`, { method: "POST" });
+      assert.equal(challengeRes.status, 402);
+      const pr = decodePaymentRequired(challengeRes.headers.get(HEADER_PAYMENT_REQUIRED));
+      const signedBad = signPaymentForRequirement(pr.accepts[0], pr.resource, {
+        agentSecretKey: agentSk,
+        url: `${srv.baseUrl}/v1/create`,
+        method: "POST",
+        mandateId16,
+        seq: badSeq,
+        latticeScale: 100n,
+      });
+      const rejRes = await fetch(`${srv.baseUrl}/v1/create`, {
+        method: "POST",
+        headers: { [HEADER_PAYMENT_SIGNATURE]: signedBad.paymentSignatureHeader },
+      });
+      assert.equal(rejRes.status, 402, `expected 402 for seq=${badSeq}`);
+      const rejBody = decodePaymentResponse(rejRes.headers.get(HEADER_PAYMENT_RESPONSE));
+      assert.equal(rejBody.success, false);
+      assert.equal(rejBody.errorReason, "ap2_seq_exceeds_max");
+    }
   } finally {
     await srv.close();
   }

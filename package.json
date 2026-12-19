@@ -1,6 +1,6 @@
 {
   "name": "@valun/x402",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Zero-dependency TypeScript/ESM SDK for x402 V2 valun-netted payments, local runtime proxy MCP 2026-07-28, and ERC-8004 proof verification.",
   "type": "module",
   "license": "MIT",

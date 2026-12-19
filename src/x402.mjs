@@ -56,6 +56,7 @@ export const WARRANT_BYTES = 210;
 export const WARRANT_HEADER_CHARS = 280;
 export const DEFAULT_PREDICATE_HASH_HEX =
   "7cbe79aab673d73c50a1e5b0d536ab8f491dd648cc6d4d7b1d48b9b3045db0c4";
+const DEFAULT_MANDATE_MAX_SEQ = 4;
 
 const UNIT_LATTICE = 100_000n;
 const GRACE_BLOCKS = 2_160n;
@@ -1512,6 +1513,18 @@ export function createValunMiddleware(config) {
           return rejectPayment(402, "invalid_warranty", "Warranty signature or expiry check failed", payerHex);
         }
       }
+    }
+
+    if (
+      predicateHashHex === DEFAULT_PREDICATE_HASH_HEX &&
+      (voucher.seq < 1 || voucher.seq > DEFAULT_MANDATE_MAX_SEQ)
+    ) {
+      return rejectPayment(
+        402,
+        "ap2_seq_exceeds_max",
+        `Voucher seq ${voucher.seq} outside default mandate breach predicate max_seq [1, ${DEFAULT_MANDATE_MAX_SEQ}]`,
+        payerHex,
+      );
     }
 
     const ap2Raw = inner.ap2Mandate ?? null;
