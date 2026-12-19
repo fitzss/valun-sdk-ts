@@ -183,7 +183,7 @@ export interface IssueNoteOptions {
 }
 
 export interface DelegateBudgetOptions {
-  op?: "mint" | "revoke" | "reclaim";
+  op?: "mint" | "revoke" | "reclaim" | "heartbeat" | "reclaim_stale";
   requestId?: string;
   delegatePubkey?: string;
   cap?: AtomicAmountInput;
