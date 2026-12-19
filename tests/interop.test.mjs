@@ -21,7 +21,17 @@ import * as clientPkg from "../src/client.mjs";
 import * as serverPkg from "../src/server.mjs";
 import * as proxyPkg from "../src/proxy_client.mjs";
 import * as erc8004Pkg from "../src/erc8004.mjs";
-import { derivePublicKey, toHex } from "../src/crypto.mjs";
+import {
+  blake2b256,
+  base64UrlEncode,
+  concatBytes,
+  derivePublicKey,
+  encodeUtf8,
+  parseStrictJson,
+  schnorrSign,
+  toHex,
+  uint64Be,
+} from "../src/crypto.mjs";
 
 const {
   HEADER_PAYMENT_REQUIRED,
@@ -34,15 +44,23 @@ const {
   X402_VERSION,
   ValunX402Error,
   assertNetworkAllowed,
+  computeMerchantId16,
+  computeVoucherTxId,
+  computeWarrantId,
   createValunFetch,
   decodePaymentRequired,
   decodePaymentResponse,
+  decodePaymentSignature,
   decodeX402Header,
   encodePaymentRequired,
+  encodePaymentSignature,
   encodeX402Header,
   normalizeRequestUrl,
+  packMandateSubject57,
   parseAmount,
+  signMandateReceipt,
   signPaymentForRequirement,
+  voucherSigningMessage,
 } = clientPkg;
 
 const {
@@ -51,6 +69,8 @@ const {
   PROXY_TOOL_NAMES,
   ValunProxyClient,
   ValunProxyError,
+  assertLoopbackUrl,
+  isLoopbackHost,
   signOwnerPolicy,
   verifyDenialReceipt,
   verifySignedReceipt,
@@ -413,17 +433,61 @@ test("Test 1d: createValunMiddleware emits PAYMENT-RESPONSE on 201 and on error 
       const challengeRes = await fetch(`${srv.baseUrl}/v1/create`, { method: "POST" });
       assert.equal(challengeRes.status, 402);
       const pr = decodePaymentRequired(challengeRes.headers.get(HEADER_PAYMENT_REQUIRED));
-      const signedBad = signPaymentForRequirement(pr.accepts[0], pr.resource, {
+      const req0 = pr.accepts[0];
+      // Client-side signer must also refuse out-of-range seq under the default predicate (X402CLI-01).
+      assert.throws(
+        () =>
+          signPaymentForRequirement(req0, pr.resource, {
+            agentSecretKey: agentSk,
+            url: `${srv.baseUrl}/v1/create`,
+            method: "POST",
+            mandateId16,
+            seq: badSeq,
+            latticeScale: 100n,
+          }),
+        (err) => err instanceof ValunX402Error && err.errorReason === "ap2_seq_exceeds_max",
+      );
+      // Forge a validly-signed out-of-range voucher directly to verify server-side enforcement still holds.
+      const now = Math.floor(Date.now() / 1000);
+      const mch16 = computeMerchantId16(req0.payTo);
+      const r97 = signMandateReceipt({
         agentSecretKey: agentSk,
-        url: `${srv.baseUrl}/v1/create`,
-        method: "POST",
+        vaultId,
         mandateId16,
         seq: badSeq,
-        latticeScale: 100n,
+        amount: 7500n,
+        merchantId16: mch16,
+      });
+      const forgedVoucher = {
+        version: X402_VERSION,
+        quoteId: req0.extra.quoteId,
+        method: "POST",
+        url: `${srv.baseUrl}/v1/create`,
+        amount: "75",
+        asset: req0.asset,
+        payTo: req0.payTo,
+        payer: toHex(derivePublicKey(agentSk)),
+        nonce: `forged-${badSeq}`,
+        seq: badSeq,
+        issuedAt: now,
+        expiresAt: req0.extra.expiresAt,
+        vaultId,
+        mandateId: mandateId16,
+        merchantId16: toHex(mch16),
+        receipt97Hex: toHex(r97),
+      };
+      forgedVoucher.signatureHex = toHex(schnorrSign(agentSk, voucherSigningMessage(forgedVoucher)));
+      const forgedHdr = encodePaymentSignature({
+        x402Version: X402_VERSION,
+        scheme: X402_SCHEME,
+        network: req0.network,
+        resource: pr.resource,
+        accepted: req0,
+        payload: { voucher: forgedVoucher },
       });
       const rejRes = await fetch(`${srv.baseUrl}/v1/create`, {
         method: "POST",
-        headers: { [HEADER_PAYMENT_SIGNATURE]: signedBad.paymentSignatureHeader },
+        headers: { [HEADER_PAYMENT_SIGNATURE]: forgedHdr },
       });
       assert.equal(rejRes.status, 402, `expected 402 for seq=${badSeq}`);
       const rejBody = decodePaymentResponse(rejRes.headers.get(HEADER_PAYMENT_RESPONSE));
@@ -1111,6 +1175,9 @@ test("Test 5: Zero runtime dependencies and zero Ergo jargon in public exports, 
   const readme = fs.readFileSync(path.join(SDK_ROOT, "README.md"), "utf8");
   const rMatch = FORBIDDEN_JARGON_RE.exec(readme);
   assert.equal(rMatch, null, `Forbidden jargon ${rMatch?.[0]} in README.md`);
+  const securityMd = fs.readFileSync(path.join(SDK_ROOT, "SECURITY.md"), "utf8");
+  const sMatch = FORBIDDEN_JARGON_RE.exec(securityMd);
+  assert.equal(sMatch, null, `Forbidden jargon ${sMatch?.[0]} in SECURITY.md`);
 
   // Verify developer-facing error codes & messages contain zero Ergo jargon
   const errorThunks = [
@@ -1151,4 +1218,464 @@ test("Test 5: Zero runtime dependencies and zero Ergo jargon in public exports, 
       return true;
     });
   }
+});
+
+// ===========================================================================
+// TEST 6: Security Seal Regressions (Drop-34 P0/P1 + Drop-37)
+// ===========================================================================
+
+function makeMockHttpRes() {
+  const headers = new Map();
+  let statusCode = 200;
+  let body = Buffer.alloc(0);
+  return {
+    headersSent: false,
+    get statusCode() {
+      return statusCode;
+    },
+    set statusCode(v) {
+      statusCode = v;
+    },
+    setHeader(k, v) {
+      headers.set(String(k).toLowerCase(), v);
+    },
+    getHeader(k) {
+      return headers.get(String(k).toLowerCase());
+    },
+    end(chunk) {
+      if (chunk !== undefined && chunk !== null) {
+        body = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      }
+      this.headersSent = true;
+    },
+    json() {
+      return JSON.parse(body.toString("utf8"));
+    },
+  };
+}
+
+function mintTestWarranty({ quorumSk, vaultIdHex, claimantPk, subject57, payoutCap = 100_000n, expiryHeight = 2_000_000n, predicateHashHex }) {
+  const vaultId = Buffer.from(vaultIdHex, "hex");
+  const wid = computeWarrantId(vaultId, claimantPk, subject57);
+  const pred = Buffer.from(predicateHashHex, "hex");
+  const body113 = concatBytes(wid, claimantPk, uint64Be(payoutCap), uint64Be(expiryHeight), pred);
+  const msg = blake2b256(concatBytes(encodeUtf8("valun-warrant/1"), vaultId, body113));
+  const sig = schnorrSign(quorumSk, msg);
+  return base64UrlEncode(concatBytes(vaultId, body113, sig));
+}
+
+test("Test 6a: X402-01, X402-03 & expectedSubjectBytes fail closed in createValunMiddleware", async () => {
+  const agentSk = Buffer.from("07".repeat(32), "hex");
+  const otherSk = Buffer.from("08".repeat(32), "hex");
+  const quorumSk = Buffer.from("09".repeat(32), "hex");
+  const claimantSk = Buffer.from("0a".repeat(32), "hex");
+  const agentPk = derivePublicKey(agentSk);
+  const otherPk = derivePublicKey(otherSk);
+  const quorumPkHex = toHex(derivePublicKey(quorumSk));
+  const claimantPk = derivePublicKey(claimantSk);
+  const claimantPkHex = toHex(claimantPk);
+  const vaultId = "aa".repeat(32);
+  const mandateId16 = "bb".repeat(16);
+  const now = 1_766_000_000;
+  const url = "http://merchant.local/v1/pay";
+
+  // creditTierRequired > 0 must throw on construction without verifyPayment (top-level and per-route).
+  assert.throws(
+    () => serverPkg.createValunMiddleware({ payTo: "merchant:a", vaultId, price: 10n, creditTierRequired: 1 }),
+    (err) => err instanceof ValunX402Error && err.code === "E_INVALID_CONFIG",
+  );
+  assert.throws(
+    () =>
+      serverPkg.createValunMiddleware({
+        payTo: "merchant:a",
+        vaultId,
+        routes: { "/v1/pay": { price: 10n, creditTierRequired: 2 } },
+      }),
+    (err) => err instanceof ValunX402Error && err.code === "E_INVALID_CONFIG",
+  );
+  // Allowed when verifyPayment is explicitly supplied.
+  assert.doesNotThrow(() =>
+    serverPkg.createValunMiddleware({
+      payTo: "merchant:a",
+      vaultId,
+      price: 10n,
+      creditTierRequired: 2,
+      verifyPayment: async () => ({ isValid: true }),
+    }),
+  );
+
+  const mw = serverPkg.createValunMiddleware({
+    payTo: "merchant:a",
+    vaultId,
+    quorumPubkey: quorumPkHex,
+    claimantPubkey: claimantPkHex,
+    price: 10n,
+    warrantyRequired: true,
+    publicHost: "merchant.local",
+    clock: () => now,
+    currentHeight: 1_900_000,
+  });
+
+  const validWarranty = mintTestWarranty({
+    quorumSk,
+    vaultIdHex: vaultId,
+    claimantPk,
+    subject57: packMandateSubject57(agentPk, mandateId16, 100_000n),
+    payoutCap: 100_000n,
+    predicateHashHex: serverPkg.DEFAULT_PREDICATE_HASH_HEX,
+  });
+  const wrongAgentWarranty = mintTestWarranty({
+    quorumSk,
+    vaultIdHex: vaultId,
+    claimantPk,
+    subject57: packMandateSubject57(otherPk, mandateId16, 100_000n),
+    payoutCap: 100_000n,
+    predicateHashHex: serverPkg.DEFAULT_PREDICATE_HASH_HEX,
+  });
+
+  async function submit({ ap2Mandate = null, creditProof149 = null, warranty = validWarranty, seq = 1, targetMw = mw }) {
+    const ch = targetMw.buildPaymentRequired(url, { method: "POST" });
+    const signed = signPaymentForRequirement(ch.payload.accepts[0], ch.payload.resource, {
+      agentSecretKey: agentSk,
+      url,
+      method: "POST",
+      mandateId16,
+      warrantyHeader: warranty,
+      ap2Mandate,
+      creditProof149,
+      seq,
+      now,
+    });
+    const req = {
+      method: "POST",
+      url: "/v1/pay",
+      headers: {
+        host: "merchant.local",
+        "payment-signature": signed.paymentSignatureHeader,
+        "x-valun-warranty": warranty,
+      },
+    };
+    const res = makeMockHttpRes();
+    const ok = await targetMw(req, res);
+    return { ok, status: res.statusCode, body: ok ? null : res.json(), payment: req.valunPayment };
+  }
+
+  // X402-01: unverified ap2Mandate fails closed (402 invalid_ap2_mandate).
+  const ap2Res = await submit({ ap2Mandate: "not-a-valid-sd-jwt" });
+  assert.equal(ap2Res.ok, false);
+  assert.equal(ap2Res.status, 402);
+  assert.equal(ap2Res.body.errorReason, "invalid_ap2_mandate");
+
+  // X402-03: unverified creditProof149 (including empty string) fails closed (402 invalid_credit_proof).
+  for (const cp of ["AAAA", ""]) {
+    const cpRes = await submit({ creditProof149: cp });
+    assert.equal(cpRes.ok, false);
+    assert.equal(cpRes.status, 402);
+    assert.equal(cpRes.body.errorReason, "invalid_credit_proof");
+  }
+
+  // expectedSubjectBytes: warrant minted for another agent must be rejected (402 invalid_warranty).
+  const wrongSubjRes = await submit({ warranty: wrongAgentWarranty });
+  assert.equal(wrongSubjRes.ok, false);
+  assert.equal(wrongSubjRes.status, 402);
+  assert.equal(wrongSubjRes.body.errorReason, "invalid_warranty");
+
+  // Valid warrant matching payerPk + mandateId16 + payoutCap without AP2/credit proof succeeds.
+  const okRes = await submit({ seq: 1 });
+  assert.equal(okRes.ok, true);
+  assert.ok(okRes.payment.transaction);
+
+  // With explicit verifyPayment callback, ap2Mandate and creditProof149 are delegated to the hook.
+  let seenAp2 = null;
+  let seenCredit = null;
+  const mwCustom = serverPkg.createValunMiddleware({
+    payTo: "merchant:a",
+    vaultId,
+    quorumPubkey: quorumPkHex,
+    claimantPubkey: claimantPkHex,
+    price: 10n,
+    warrantyRequired: true,
+    creditTierRequired: 1,
+    publicHost: "merchant.local",
+    clock: () => now,
+    currentHeight: 1_900_000,
+    verifyPayment: async ({ envelope }) => {
+      seenAp2 = envelope.payload.ap2Mandate;
+      seenCredit = envelope.payload.creditProof149;
+      return { isValid: true };
+    },
+  });
+  const customOk = await submit({ ap2Mandate: "custom-ap2", creditProof149: "custom-cp", targetMw: mwCustom });
+  assert.equal(customOk.ok, true);
+  assert.equal(seenAp2, "custom-ap2");
+  assert.equal(seenCredit, "custom-cp");
+});
+
+test("Test 6b: HOST-01 strict IPv4-mapped IPv6 and normalized loopback parsing", () => {
+  for (const ok of [
+    "localhost",
+    "127.0.0.1",
+    "127.255.255.255",
+    "::1",
+    "[::1]",
+    "0::1",
+    "::0001",
+    "0:0:0:0:0:0:0:1",
+    "::ffff:127.0.0.1",
+    "::ffff:127.1.2.3",
+    "::ffff:7f00:1",
+    "::ffff:7fff:ffff",
+    "0:0:0:0:0:ffff:7f00:1",
+    "0000:0000:0000:0000:0000:ffff:127.0.0.1",
+  ]) {
+    assert.equal(isLoopbackHost(ok), true, `expected loopback for ${ok}`);
+  }
+  for (const bad of [
+    "::ffff:7f",
+    "::ffff:7f:1",
+    "::ffff:7f0:1",
+    "::ffff:7ff:1",
+    "::ffff:7fe:abcd",
+    "::ffff:007f:1",
+    "::ffff:0:7f00:1",
+    "::ffff:7e00:1",
+    "::ffff:8000:1",
+    "::ffff:128.0.0.1",
+    "::127.0.0.1",
+    "::",
+    "::2",
+  ]) {
+    assert.equal(isLoopbackHost(bad), false, `expected non-loopback for ${bad}`);
+    assert.throws(
+      () => assertLoopbackUrl(`http://[${bad}]:8787`),
+      (err) => err instanceof ValunProxyError && err.code === "E_NON_LOOPBACK_HOST",
+    );
+  }
+});
+
+test("Test 6c: SIG-06 verifySignedReceipt / verifyDenialReceipt reject appended __proto__ keys", () => {
+  const repro = JSON.parse(
+    JSON.stringify({
+      schema: "valun-denial-receipt/1",
+      receipt_id: "11".repeat(32),
+      passport_id: "22".repeat(32),
+      tool: "valun_pay",
+      error_code: "E_DOMAIN_DENIED",
+      reason: "denied",
+      escalation_required: true,
+      request_hash: "33".repeat(32),
+      policy_seq: 0,
+      state_seq: 0,
+      issued_at: 1_766_000_000,
+    }),
+  );
+  const sk = Buffer.from("05".repeat(32), "hex");
+  const pkHex = toHex(derivePublicKey(sk));
+  const canonical = JSON.stringify(
+    Object.fromEntries(Object.keys(repro).sort().map((k) => [k, repro[k]])),
+  );
+  const digest = blake2b256(concatBytes(encodeUtf8("valun-denial-receipt/1"), Uint8Array.of(0), encodeUtf8(canonical)));
+  const sigHex = toHex(schnorrSign(sk, digest));
+  const validJson = JSON.stringify({ ...repro, signature: sigHex });
+  assert.equal(verifyDenialReceipt(JSON.parse(validJson), pkHex), true);
+
+  for (const injected of ["null", "123", '"injected"', "true"]) {
+    const mutatedJson = validJson.slice(0, -1) + `,"__proto__":${injected}}`;
+    const parsed = JSON.parse(mutatedJson);
+    assert.equal(verifyDenialReceipt(parsed, pkHex), false, `expected reject for __proto__:${injected}`);
+    assert.equal(
+      verifySignedReceipt("valun-denial-receipt/1", parsed, pkHex),
+      false,
+      `expected verifySignedReceipt reject for __proto__:${injected}`,
+    );
+  }
+});
+
+test("Test 6d: X402TX-01, X402-02, X402-07, X402-12 (txId parity, closed keys, strict strings, float seq)", async () => {
+  const valunRoot = requireValunRoot();
+  const agentSk = Buffer.from("0b".repeat(32), "hex");
+  const vaultId = "cc".repeat(32);
+  const mandateId16 = "dd".repeat(16);
+  const now = 1_766_000_000;
+  const url = "http://merchant.local/v1/pay";
+
+  const mw = serverPkg.createValunMiddleware({
+    payTo: "123",
+    vaultId,
+    price: 10n,
+    warrantyRequired: false,
+    publicHost: "merchant.local",
+    clock: () => now,
+  });
+
+  // X402TX-01: cross-language parity with valun_core.x402_netted.compute_voucher_tx_id across attachments.
+  const ch0 = mw.buildPaymentRequired(url, { method: "POST" });
+  const signed0 = signPaymentForRequirement(ch0.payload.accepts[0], ch0.payload.resource, {
+    agentSecretKey: agentSk,
+    url,
+    method: "POST",
+    mandateId16,
+    warrantyHeader: "W".repeat(280),
+    ap2Mandate: "a.b.c",
+    creditProof149: "C".repeat(199),
+    seq: 1,
+    now,
+  });
+  const tsTxNoAttach = computeVoucherTxId(signed0.envelope.payload.voucher);
+  const tsTxAttach = computeVoucherTxId(signed0.envelope.payload.voucher, {
+    warrantyHeader: "W".repeat(280),
+    ap2Mandate: "a.b.c",
+    creditProofB64: "C".repeat(199),
+  });
+  assert.notEqual(tsTxNoAttach, tsTxAttach);
+  const pyTx = runPythonJsonSync(
+    `
+import json, os
+from valun_core.x402_netted import compute_voucher_tx_id
+v = json.loads(os.environ["V_JSON"])
+print(json.dumps({
+    "no_attach": compute_voucher_tx_id(v),
+    "attach": compute_voucher_tx_id(v, warranty_header="W"*280, ap2_mandate="a.b.c", credit_proof_b64="C"*199),
+}))
+`,
+    { cwd: valunRoot, env: { V_JSON: JSON.stringify(signed0.envelope.payload.voucher) } },
+  );
+  assert.equal(tsTxNoAttach, pyTx.no_attach);
+  assert.equal(tsTxAttach, pyTx.attach);
+
+  // X402-02: extra unknown key in payload.voucher rejected (402).
+  const chExtra = mw.buildPaymentRequired(url, { method: "POST" });
+  const sExtra = signPaymentForRequirement(chExtra.payload.accepts[0], chExtra.payload.resource, {
+    agentSecretKey: agentSk,
+    url,
+    method: "POST",
+    mandateId16,
+    seq: 1,
+    now,
+  });
+  sExtra.envelope.payload.voucher.evil = "injected";
+  const resExtra = makeMockHttpRes();
+  assert.equal(
+    await mw(
+      { method: "POST", url: "/v1/pay", headers: { host: "merchant.local", "payment-signature": encodePaymentSignature(sExtra.envelope) } },
+      resExtra,
+    ),
+    false,
+  );
+  assert.equal(resExtra.statusCode, 402);
+
+  // X402-07: non-string payTo (123 instead of "123") must be rejected even if re-signed.
+  const chType = mw.buildPaymentRequired(url, { method: "POST" });
+  const sType = signPaymentForRequirement(chType.payload.accepts[0], chType.payload.resource, {
+    agentSecretKey: agentSk,
+    url,
+    method: "POST",
+    mandateId16,
+    seq: 1,
+    now,
+  });
+  sType.envelope.payload.voucher.payTo = 123;
+  sType.envelope.payload.voucher.signatureHex = toHex(schnorrSign(agentSk, voucherSigningMessage(sType.envelope.payload.voucher)));
+  const resType = makeMockHttpRes();
+  assert.equal(
+    await mw(
+      { method: "POST", url: "/v1/pay", headers: { host: "merchant.local", "payment-signature": encodePaymentSignature(sType.envelope) } },
+      resType,
+    ),
+    false,
+  );
+  assert.equal(resType.statusCode, 402);
+
+  // X402-12: float literal `seq: 1.0` rejected in decodePaymentSignature and createValunMiddleware.
+  const chFloat = mw.buildPaymentRequired(url, { method: "POST" });
+  const sFloat = signPaymentForRequirement(chFloat.payload.accepts[0], chFloat.payload.resource, {
+    agentSecretKey: agentSk,
+    url,
+    method: "POST",
+    mandateId16,
+    seq: 1,
+    now,
+  });
+  const floatJson = JSON.stringify(sFloat.envelope).replace('"seq":1,', '"seq":1.0,');
+  const floatHdr = Buffer.from(floatJson, "utf8").toString("base64");
+  assert.throws(() => decodePaymentSignature(floatHdr), (err) => err instanceof ValunX402Error && err.code === "E_FLOAT_FORBIDDEN");
+  const resFloat = makeMockHttpRes();
+  assert.equal(
+    await mw({ method: "POST", url: "/v1/pay", headers: { host: "merchant.local", "payment-signature": floatHdr } }, resFloat),
+    false,
+  );
+  assert.equal(resFloat.statusCode, 402);
+});
+
+test("Test 6e: X402CLI-01/02, X402FETCH-02, unknown createValunFetch keys, and lone UTF-16 surrogates", async () => {
+  const agentSk = Buffer.from("0c".repeat(32), "hex");
+  const mandateId16 = "ee".repeat(16);
+  const url = "http://merchant.local/v1/pay";
+  const ch = buildSampleChallenge(url, { amount: "10", latticeScale: 2, method: "POST", payTo: "merchant:a" });
+  const req0 = ch.payload.accepts[0];
+
+  // X402CLI-01: default predicate enforces 1 <= seq <= 4; custom predicate enforces seq >= 1.
+  for (const bad of [-1, 0, 5, 1.5]) {
+    assert.throws(
+      () => signPaymentForRequirement(req0, ch.payload.resource, { agentSecretKey: agentSk, url, mandateId16, seq: bad, latticeScale: 2n }),
+      (err) => err instanceof ValunX402Error && err.errorReason === "ap2_seq_exceeds_max",
+    );
+  }
+  const customReq = structuredClone(req0);
+  customReq.extra.slot3PredicateHash = "11".repeat(32);
+  assert.throws(
+    () => signPaymentForRequirement(customReq, ch.payload.resource, { agentSecretKey: agentSk, url, mandateId16, seq: 0, latticeScale: 2n }),
+    (err) => err instanceof ValunX402Error && err.errorReason === "ap2_seq_exceeds_max",
+  );
+  assert.doesNotThrow(() =>
+    signPaymentForRequirement(customReq, ch.payload.resource, { agentSecretKey: agentSk, url, mandateId16, seq: 5, latticeScale: 2n }),
+  );
+
+  // X402CLI-02: signPaymentForRequirement checks requirement.extra.latticeScale.
+  for (const badScale of [1, 0, -1, "2", null, 1.5]) {
+    const badReq = structuredClone(req0);
+    badReq.extra.latticeScale = badScale;
+    assert.throws(
+      () => signPaymentForRequirement(badReq, ch.payload.resource, { agentSecretKey: agentSk, url, mandateId16, seq: 1, latticeScale: 2n }),
+      (err) => err instanceof ValunX402Error && err.code === "E_LATTICE_SCALE_MISMATCH",
+    );
+  }
+
+  // X402FETCH-02: seqStart < 1 rejected; seq > 4 under default predicate blocked before signing & rolls back budget.
+  assert.throws(
+    () => createValunFetch({ maxSpendSats: 100n, seqStart: 0 }),
+    (err) => err instanceof ValunX402Error && err.code === "E_INVALID_CONFIG",
+  );
+  const vfOob = createValunFetch({
+    maxSpendSats: 100n,
+    expectedLatticeScale: 2n,
+    agentSecretKey: agentSk,
+    defaultMandateId16: mandateId16,
+    seqStart: 5,
+    fetchImpl: async () => new Response(null, { status: 402, headers: { [HEADER_PAYMENT_REQUIRED]: ch.header } }),
+  });
+  await assert.rejects(
+    () => vfOob(url, { method: "POST" }),
+    (err) => err instanceof ValunX402Error && err.errorReason === "ap2_seq_exceeds_max",
+  );
+  assert.equal(vfOob.getSpentSats(), 0n);
+
+  // Unknown option key in createValunFetch (including Drop-24 `signer` typo) throws E_INVALID_CONFIG.
+  assert.throws(
+    () => createValunFetch({ maxSpendSats: 100n, signer: () => {} }),
+    (err) => err instanceof ValunX402Error && err.code === "E_INVALID_CONFIG",
+  );
+  assert.throws(
+    () => createValunFetch({ maxSpendSats: 100n, unknownOption: true }),
+    (err) => err instanceof ValunX402Error && err.code === "E_INVALID_CONFIG",
+  );
+
+  // Lone UTF-16 surrogates rejected in parseStrictJson and decodeX402Header; valid surrogate pair allowed.
+  for (const badJson of ['{"a":"\\uD800"}', '{"a":"\\uDFFF"}', '{"\\uD800":1}', '{"a":"\\uDC00\\uD800"}', '{"a":"\\uD800a"}']) {
+    const raw = Buffer.from(badJson, "utf8");
+    assert.throws(() => parseStrictJson(raw), (err) => err.code === "E_JSON_FORMAT");
+    assert.throws(() => decodeX402Header(raw.toString("base64")), (err) => err instanceof ValunX402Error && err.code === "E_JSON_FORMAT");
+  }
+  const okPair = Buffer.from('{"a":"\\uD83D\\uDE00","b":"\\\\uD800"}', "utf8");
+  assert.deepEqual(decodeX402Header(okPair.toString("base64")), { a: "😀", b: "\\uD800" });
 });

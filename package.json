@@ -40,7 +40,9 @@
   },
   "files": [
     "src",
+    "LICENSE",
     "README.md",
+    "SECURITY.md",
     "tsconfig.json"
   ],
   "scripts": {

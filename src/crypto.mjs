@@ -202,9 +202,24 @@ export function base64UrlDecodeStrict(text, errFactory = defaultError, code = "E
 // Strict JSON Safety Scanner (runs BEFORE JSON.parse) & Canonical JCS JSON
 // ---------------------------------------------------------------------------
 
+export function hasLoneSurrogate(str) {
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= str.length) return true;
+      const next = str.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return true;
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function scanJsonSafety(
   text,
-  { maxDepth = DEFAULT_MAX_JSON_DEPTH, rejectFloats = false, errFactory = defaultError } = {},
+  { maxDepth = DEFAULT_MAX_JSON_DEPTH, rejectFloats = false, rejectLoneSurrogates = true, errFactory = defaultError } = {},
 ) {
   const n = text.length;
   const stack = [];
@@ -266,9 +281,14 @@ export function scanJsonSafety(
     if (ch === 0x22 /* " */) {
       const start = i;
       i++;
+      let hasUnicodeEscape = false;
+      let hasRawSurrogate = false;
       while (i < n) {
         const sc = text.charCodeAt(i);
         if (sc === 0x5c /* \ */) {
+          if (i + 1 < n && text.charCodeAt(i + 1) === 0x75 /* u */) {
+            hasUnicodeEscape = true;
+          }
           i += 2;
           continue;
         }
@@ -279,24 +299,36 @@ export function scanJsonSafety(
         if (sc < 0x20) {
           throw errFactory("E_JSON_FORMAT", "Malformed JSON: unescaped control character in string");
         }
+        if (sc >= 0xd800 && sc <= 0xdfff) {
+          hasRawSurrogate = true;
+        }
         i++;
       }
       if (i > n || text.charCodeAt(i - 1) !== 0x22) {
         throw errFactory("E_JSON_FORMAT", "Malformed JSON: unterminated string literal");
       }
       const top = stack.at(-1);
-      if (top && top.isObj && top.expectKey) {
-        let keyName;
+      const isKey = Boolean(top && top.isObj && top.expectKey);
+      if (isKey || (rejectLoneSurrogates && (hasUnicodeEscape || hasRawSurrogate))) {
+        let decodedStr;
         try {
-          keyName = JSON.parse(text.slice(start, i));
+          decodedStr = JSON.parse(text.slice(start, i));
         } catch {
-          throw errFactory("E_JSON_FORMAT", "Malformed JSON: invalid object key escape");
+          throw errFactory(
+            "E_JSON_FORMAT",
+            isKey ? "Malformed JSON: invalid object key escape" : "Malformed JSON: invalid string escape",
+          );
         }
-        if (top.keys.has(keyName)) {
-          throw errFactory("E_DUPLICATE_JSON_KEY", `Duplicate JSON object key: ${JSON.stringify(keyName)}`);
+        if (rejectLoneSurrogates && hasLoneSurrogate(decodedStr)) {
+          throw errFactory("E_JSON_FORMAT", "Malformed JSON: lone UTF-16 surrogate not allowed");
         }
-        top.keys.add(keyName);
-        top.expectKey = false;
+        if (isKey) {
+          if (top.keys.has(decodedStr)) {
+            throw errFactory("E_DUPLICATE_JSON_KEY", `Duplicate JSON object key: ${JSON.stringify(decodedStr)}`);
+          }
+          top.keys.add(decodedStr);
+          top.expectKey = false;
+        }
       }
       continue;
     }
@@ -335,6 +367,7 @@ export function parseStrictJson(
     maxBytes = null,
     maxDepth = DEFAULT_MAX_JSON_DEPTH,
     rejectFloats = false,
+    rejectLoneSurrogates = true,
     requireObject = true,
     errFactory = defaultError,
   } = {},
@@ -354,7 +387,7 @@ export function parseStrictJson(
     throw errFactory("E_JSON_FORMAT", "JSON input must be a string or Uint8Array");
   }
 
-  scanJsonSafety(text, { maxDepth, rejectFloats, errFactory });
+  scanJsonSafety(text, { maxDepth, rejectFloats, rejectLoneSurrogates, errFactory });
 
   let parsed;
   try {

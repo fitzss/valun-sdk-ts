@@ -73,6 +73,45 @@ function fail(code, message, extra = {}) {
   return new ValunProxyError(message, { code, errorCode: code, ...extra });
 }
 
+const IPV6_GROUP_RE = /^[0-9a-f]{1,4}$/;
+
+function parseIpv6Bytes(addr) {
+  if (addr.includes("%")) return null;
+  let normalized = addr;
+  if (normalized.includes(".")) {
+    const lastColon = normalized.lastIndexOf(":");
+    if (lastColon < 0) return null;
+    const ipv4 = normalized.slice(lastColon + 1);
+    if (isIP(ipv4) !== 4) return null;
+    const octets = ipv4.split(".").map((part) => Number(part));
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+  let groups;
+  if (halves.length === 2) {
+    const left = halves[0] === "" ? [] : halves[0].split(":");
+    const right = halves[1] === "" ? [] : halves[1].split(":");
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    groups = [...left, ...new Array(missing).fill("0"), ...right];
+  } else {
+    groups = normalized.split(":");
+    if (groups.length !== 8) return null;
+  }
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    const g = groups[i];
+    if (!IPV6_GROUP_RE.test(g)) return null;
+    const val = parseInt(g, 16);
+    out[i * 2] = (val >>> 8) & 0xff;
+    out[i * 2 + 1] = val & 0xff;
+  }
+  return out;
+}
+
 export function isLoopbackHost(hostname) {
   if (typeof hostname !== "string") return false;
   let cleaned = hostname.trim().toLowerCase();
@@ -85,9 +124,26 @@ export function isLoopbackHost(hostname) {
     return cleaned.startsWith("127.");
   }
   if (ipVer === 6) {
-    if (cleaned === "::1" || cleaned === "0:0:0:0:0:0:0:1") return true;
-    if (cleaned.startsWith("::ffff:127.")) return true;
-    if (cleaned.startsWith("::ffff:7f")) return true;
+    const bytes = parseIpv6Bytes(cleaned);
+    if (bytes === null) return false;
+    for (let i = 0; i < 10; i++) {
+      if (bytes[i] !== 0) return false;
+    }
+    // 128-bit IPv6 loopback (::1 in any canonical or expanded representation).
+    if (
+      bytes[10] === 0 &&
+      bytes[11] === 0 &&
+      bytes[12] === 0 &&
+      bytes[13] === 0 &&
+      bytes[14] === 0 &&
+      bytes[15] === 1
+    ) {
+      return true;
+    }
+    // Strict IPv4-mapped IPv6 loopback (::ffff:127.0.0.0/104 only).
+    if (bytes[10] === 0xff && bytes[11] === 0xff && bytes[12] === 0x7f) {
+      return true;
+    }
   }
   return false;
 }
@@ -183,7 +239,7 @@ function makeRequestId(prefix = "sdk") {
 }
 
 export function verifySignedReceipt(domainTag, receipt, signerPubkeyHex) {
-  if (typeof domainTag !== "string" || !domainTag || !isPlainObject(receipt)) {
+  if (typeof domainTag !== "string" || !domainTag || !isPlainObject(receipt) || !Object.hasOwn(receipt, "signature")) {
     return false;
   }
   const sigHex = receipt.signature;
@@ -196,9 +252,15 @@ export function verifySignedReceipt(domainTag, receipt, signerPubkeyHex) {
   try {
     const sig = fromHex(sigHex, 65, { errFactory: fail });
     const pk = fromHex(signerPubkeyHex, 33, { errFactory: fail });
-    const unsigned = {};
+    const unsigned = Object.create(null);
     for (const key of Object.keys(receipt)) {
-      if (key !== "signature") unsigned[key] = receipt[key];
+      if (key === "signature") continue;
+      Object.defineProperty(unsigned, key, {
+        value: receipt[key],
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
     }
     const digest = domainDigest(domainTag, unsigned, fail);
     return schnorrVerify(sig, digest, pk);

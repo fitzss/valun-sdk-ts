@@ -48,7 +48,7 @@ export interface PaymentRequirementExtra {
   merchantId16?: string;
   expiresAt?: number;
   method?: string;
-  latticeScale?: number | string;
+  latticeScale?: number;
   [key: string]: unknown;
 }
 
@@ -301,6 +301,10 @@ export interface ValunMiddlewareConfig {
   currentHeight?: number | bigint;
   getCurrentHeight?: () => number | bigint;
   clock?: () => number;
+  /**
+   * Required when any route sets `creditTierRequired > 0` or accepts non-empty `payload.ap2Mandate`
+   * or non-null `payload.creditProof149`; without it, `createValunMiddleware` fails closed.
+   */
   verifyPayment?: (context: {
     envelope: PaymentSignaturePayload;
     voucher: PaymentVoucher;
@@ -332,7 +336,10 @@ export declare function assertNetworkAllowed(
 ): void;
 
 export declare function encodeX402Header(payload: Record<string, unknown>): string;
-export declare function decodeX402Header(headerValue: string): Record<string, unknown>;
+export declare function decodeX402Header(
+  headerValue: string,
+  options?: { rejectFloats?: boolean },
+): Record<string, unknown>;
 export declare function encodePaymentRequired(payload: PaymentRequiredPayload): string;
 export declare function decodePaymentRequired(headerValue: string): PaymentRequiredPayload;
 export declare function encodePaymentSignature(payload: PaymentSignaturePayload): string;
@@ -392,7 +399,14 @@ export declare function voucherSigningMessage(
     creditProofB64?: string | null;
   },
 ): Uint8Array;
-export declare function computeVoucherTxId(voucher: PaymentVoucher): string;
+export declare function computeVoucherTxId(
+  voucher: Omit<PaymentVoucher, "signatureHex"> | PaymentVoucher,
+  attachments?: {
+    warrantyHeader?: string | null;
+    ap2Mandate?: string | null;
+    creditProofB64?: string | null;
+  },
+): string;
 export declare function signPaymentForRequirement(
   requirement: PaymentRequirement,
   resource: PaymentResource,

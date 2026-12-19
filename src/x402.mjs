@@ -90,6 +90,36 @@ const REQUIRED_VOUCHER_KEYS = Object.freeze([
   "receipt97Hex",
   "signatureHex",
 ]);
+const REQUIRED_VOUCHER_KEY_SET = new Set(REQUIRED_VOUCHER_KEYS);
+const VOUCHER_STRING_KEYS = Object.freeze(["quoteId", "method", "url", "asset", "payTo", "nonce"]);
+const ALLOWED_VALUN_FETCH_OPTIONS = new Set([
+  "proxyUrl",
+  "proxyClient",
+  "rootAgentPubkeyHex",
+  "maxSpendSats",
+  "perTxMaxSats",
+  "expectedAsset",
+  "expectedLatticeScale",
+  "expectedPayTo",
+  "expectedVaultId",
+  "allowedNetworks",
+  "allowedDomains",
+  "allowedRedirectHosts",
+  "warrantId",
+  "ap2Mandate",
+  "creditProof149",
+  "unit",
+  "scheme",
+  "agentSecretKey",
+  "defaultWarrantyHeader",
+  "defaultMandateId16",
+  "seqStart",
+  "requirePaymentResponse",
+  "fetchImpl",
+  "clock",
+  "signPayment",
+  "onPayment",
+]);
 
 export class ValunX402Error extends Error {
   constructor(
@@ -159,7 +189,7 @@ function parseCapBigInt(value, fieldName, { min = 0n } = {}) {
   return value;
 }
 
-function parseQuotedLatticeScale(rawScale) {
+function parseQuotedLatticeScale(rawScale, { allowString = false } = {}) {
   if (rawScale === undefined) return 1n;
   if (typeof rawScale === "bigint") {
     if (rawScale < 1n || rawScale > MAX_I63) {
@@ -177,7 +207,7 @@ function parseQuotedLatticeScale(rawScale) {
     }
     return BigInt(rawScale);
   }
-  if (typeof rawScale === "string") {
+  if (allowString && typeof rawScale === "string") {
     if (!UINT_POS_RE.test(rawScale) || rawScale.length > 20) {
       throw makeError(
         "E_LATTICE_SCALE_MISMATCH",
@@ -272,7 +302,7 @@ export function encodeX402Header(payload) {
   return encoded;
 }
 
-export function decodeX402Header(headerValue) {
+export function decodeX402Header(headerValue, { rejectFloats = false } = {}) {
   if (typeof headerValue !== "string") {
     throw makeError("E_INVALID_HEADER", "x402 header must be a string");
   }
@@ -287,7 +317,8 @@ export function decodeX402Header(headerValue) {
   return parseStrictJson(rawBytes, {
     maxBytes: MAX_HEADER_BYTES,
     maxDepth: MAX_JSON_DEPTH,
-    rejectFloats: false,
+    rejectFloats,
+    rejectLoneSurrogates: true,
     requireObject: true,
     errFactory: (code, msg) => makeError(code, msg),
   });
@@ -325,7 +356,7 @@ export function encodePaymentSignature(payload) {
 }
 
 export function decodePaymentSignature(headerValue) {
-  const obj = decodeX402Header(headerValue);
+  const obj = decodeX402Header(headerValue, { rejectFloats: true });
   if (obj.x402Version !== X402_VERSION) {
     throw makeError("E_UNSUPPORTED_VERSION", "Unsupported x402Version; expected 2", "unsupported_x402_version");
   }
@@ -563,9 +594,16 @@ export function voucherSigningMessage(voucher, { warrantyHeader = null, ap2Manda
   return blake2b256(concatBytes(...parts));
 }
 
-export function computeVoucherTxId(voucher) {
-  const raw = encodeUtf8(canonicalJsonStringify(voucher, { allowFloats: true, errFactory: makeError }));
-  return toHex(blake2b256(concatBytes(VOUCHER_TX_DOMAIN, raw)));
+export function computeVoucherTxId(
+  voucher,
+  { warrantyHeader = null, ap2Mandate = null, creditProofB64 = null } = {},
+) {
+  const canonicalMsg = voucherSigningMessage(voucher, {
+    warrantyHeader,
+    ap2Mandate,
+    creditProofB64,
+  });
+  return toHex(blake2b256(concatBytes(VOUCHER_TX_DOMAIN, canonicalMsg)));
 }
 
 export function signPaymentForRequirement(
@@ -604,6 +642,50 @@ export function signPaymentForRequirement(
   const payTo = String(requirement.payTo ?? "");
   const asset = String(requirement.asset ?? "");
   const extra = isPlainObject(requirement.extra) ? requirement.extra : {};
+  if (Object.hasOwn(extra, "latticeScale") && extra.latticeScale !== undefined) {
+    const quotedScale = parseQuotedLatticeScale(extra.latticeScale, { allowString: false });
+    if (quotedScale !== scale) {
+      throw makeError(
+        "E_LATTICE_SCALE_MISMATCH",
+        `Quoted latticeScale ${quotedScale} does not match pinned latticeScale ${scale}`,
+        "lattice_scale_mismatch",
+      );
+    }
+  }
+  let seqBig;
+  if (typeof seq === "number") {
+    if (!Number.isSafeInteger(seq)) {
+      throw makeError("E_SEQ_OUT_OF_RANGE", "voucher seq must be a safe integer", "ap2_seq_exceeds_max");
+    }
+    seqBig = BigInt(seq);
+  } else if (typeof seq === "bigint") {
+    if (seq > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw makeError("E_SEQ_OUT_OF_RANGE", "voucher seq exceeds safe integer range", "ap2_seq_exceeds_max");
+    }
+    seqBig = seq;
+  } else {
+    throw makeError("E_SEQ_OUT_OF_RANGE", "voucher seq must be an integer", "ap2_seq_exceeds_max");
+  }
+  if (seqBig < 1n || seqBig > MAX_I63) {
+    throw makeError("E_SEQ_OUT_OF_RANGE", `voucher seq ${seqBig} must be in [1, ${MAX_I63}]`, "ap2_seq_exceeds_max");
+  }
+  let isDefaultPred =
+    typeof extra.slot3PredicateHash === "string" &&
+    extra.slot3PredicateHash.toLowerCase() === DEFAULT_PREDICATE_HASH_HEX;
+  if (!isDefaultPred && typeof warrantyHeader === "string" && warrantyHeader.length > 0) {
+    try {
+      isDefaultPred = decodeWarrantyHeader(warrantyHeader).predicateHashHex === DEFAULT_PREDICATE_HASH_HEX;
+    } catch {
+      // Malformed warranty headers are rejected downstream during verification.
+    }
+  }
+  if (isDefaultPred && seqBig > BigInt(DEFAULT_MANDATE_MAX_SEQ)) {
+    throw makeError(
+      "E_SEQ_OUT_OF_RANGE",
+      `voucher seq ${seqBig} exceeds mandate max_seq ${DEFAULT_MANDATE_MAX_SEQ}`,
+      "ap2_seq_exceeds_max",
+    );
+  }
   const vaultId = fromHex(extra.vaultId, 32, { label: "extra.vaultId", errFactory: makeError });
   const merchantId16 =
     typeof extra.merchantId16 === "string"
@@ -735,6 +817,17 @@ function stripPaymentHeaders(headers) {
 export function createValunFetch(options = {}) {
   if (!isPlainObject(options)) {
     throw makeError("E_INVALID_CONFIG", "createValunFetch expects an options object");
+  }
+  for (const key of Object.keys(options)) {
+    if (!ALLOWED_VALUN_FETCH_OPTIONS.has(key)) {
+      throw makeError("E_INVALID_CONFIG", `Unknown createValunFetch option ${JSON.stringify(key)}`);
+    }
+  }
+  if (
+    options.seqStart !== undefined &&
+    (typeof options.seqStart !== "number" || !Number.isSafeInteger(options.seqStart) || options.seqStart < 1)
+  ) {
+    throw makeError("E_INVALID_CONFIG", "seqStart must be a positive safe integer (>= 1)");
   }
   const maxSpendSats =
     options.maxSpendSats === undefined ? 0n : parseCapBigInt(options.maxSpendSats, "maxSpendSats", { min: 0n });
@@ -891,7 +984,7 @@ export function createValunFetch(options = {}) {
     }
 
     // Pin extra.latticeScale strictly to prevent hostile multiplier inflation (V120-01).
-    const quotedScale = parseQuotedLatticeScale(extra.latticeScale);
+    const quotedScale = parseQuotedLatticeScale(extra.latticeScale, { allowString: false });
     if (quotedScale !== expectedLatticeScale) {
       throw makeError(
         "E_LATTICE_SCALE_MISMATCH",
@@ -982,6 +1075,7 @@ export function createValunFetch(options = {}) {
           paymentSignatureHeader = signed.paymentSignatureHeader;
           warrantyHeader = signed.warrantyHeader ?? warrantyHeader ?? defaultWarrantyHeader;
         } else if (agentSecretKey !== null && defaultMandateId16 !== null) {
+          const candSeq = localSeq;
           const signed = signPaymentForRequirement(chosen, paymentRequired.resource, {
             agentSecretKey,
             url: currentUrl,
@@ -990,11 +1084,12 @@ export function createValunFetch(options = {}) {
             warrantyHeader: warrantyHeader ?? defaultWarrantyHeader,
             ap2Mandate,
             creditProof149,
-            seq: localSeq++,
+            seq: candSeq,
             latticeScale: expectedLatticeScale,
             allowedNetworks,
             now,
           });
+          localSeq = candSeq + 1;
           paymentSignatureHeader = signed.paymentSignatureHeader;
           warrantyHeader = signed.warrantyHeader;
         } else {
@@ -1120,14 +1215,28 @@ function normalizePrice(price) {
   return parseAmount(price, "price");
 }
 
-function buildRouteEntry(raw, defaults) {
+function normalizeCreditTier(rawTier, label, hasCustomVerify) {
+  if (typeof rawTier !== "number" || !Number.isSafeInteger(rawTier) || rawTier < 0) {
+    throw makeError("E_INVALID_CONFIG", `${label} must be a non-negative safe integer`);
+  }
+  if (rawTier > 0 && !hasCustomVerify) {
+    throw makeError(
+      "E_INVALID_CONFIG",
+      `${label} > 0 requires an explicit verifyPayment callback to verify creditProof149`,
+    );
+  }
+  return rawTier;
+}
+
+function buildRouteEntry(raw, defaults, hasCustomVerify, label = "route.creditTierRequired") {
+  const rawTier = raw.creditTierRequired ?? defaults.creditTierRequired;
   return {
     price: normalizePrice(raw.price),
     asset: raw.asset ?? defaults.asset,
     description: raw.description ?? defaults.description,
     mimeType: raw.mimeType ?? defaults.mimeType,
     maxTimeoutSeconds: raw.maxTimeoutSeconds ?? defaults.maxTimeoutSeconds,
-    creditTierRequired: raw.creditTierRequired ?? defaults.creditTierRequired,
+    creditTierRequired: normalizeCreditTier(rawTier, label, hasCustomVerify),
     warrantyRequired: raw.warrantyRequired ?? defaults.warrantyRequired,
     methods: new Set((raw.methods ?? ["GET", "POST"]).map((m) => String(m).toUpperCase())),
   };
@@ -1169,12 +1278,17 @@ export function createValunMiddleware(config) {
           "latticeScale",
           { min: 1n },
         );
+  const customVerify = config.verifyPayment ?? null;
+  if (customVerify !== null && typeof customVerify !== "function") {
+    throw makeError("E_INVALID_CONFIG", "verifyPayment must be a function when provided");
+  }
+  const hasCustomVerify = typeof customVerify === "function";
   const defaults = {
     asset: config.asset ?? X402_ASSET_BTC_SAT,
     description: config.description ?? "Valun x402 V2 protected resource",
     mimeType: config.mimeType ?? "application/json",
     maxTimeoutSeconds: config.maxTimeoutSeconds ?? 60,
-    creditTierRequired: config.creditTierRequired ?? 0,
+    creditTierRequired: normalizeCreditTier(config.creditTierRequired ?? 0, "creditTierRequired", hasCustomVerify),
     warrantyRequired: config.warrantyRequired !== false,
   };
 
@@ -1185,10 +1299,10 @@ export function createValunMiddleware(config) {
       if (!routePath.startsWith("/")) {
         throw makeError("E_INVALID_CONFIG", "Route paths must start with '/'");
       }
-      routeMap.set(routePath, buildRouteEntry(routeCfg, defaults));
+      routeMap.set(routePath, buildRouteEntry(routeCfg, defaults, hasCustomVerify, `routes[${routePath}].creditTierRequired`));
     }
   } else if (config.price !== undefined) {
-    defaultRoute = buildRouteEntry(config, defaults);
+    defaultRoute = buildRouteEntry(config, defaults, hasCustomVerify, "creditTierRequired");
   } else {
     throw makeError("E_INVALID_CONFIG", "Provide either price or routes in middleware config");
   }
@@ -1200,7 +1314,6 @@ export function createValunMiddleware(config) {
   const getCurrentHeight =
     config.getCurrentHeight ?? (() => (config.currentHeight !== undefined ? config.currentHeight : 0));
   const onSettled = config.onSettled ?? null;
-  const customVerify = config.verifyPayment ?? null;
 
   let quoteCounter = 1n;
   const quotes = new Map();
@@ -1368,7 +1481,7 @@ export function createValunMiddleware(config) {
 
     let envelope;
     try {
-      envelope = decodeX402Header(paySigHeader);
+      envelope = decodeX402Header(paySigHeader, { rejectFloats: true });
     } catch (err) {
       return rejectPayment(402, err.errorReason ?? "invalid_payment_signature", err.message);
     }
@@ -1396,8 +1509,18 @@ export function createValunMiddleware(config) {
         return rejectPayment(402, "invalid_payment_signature", `Missing voucher field ${rk}`);
       }
     }
+    for (const k of Object.keys(voucher)) {
+      if (!REQUIRED_VOUCHER_KEY_SET.has(k)) {
+        return rejectPayment(402, "invalid_payment_signature", `Unexpected voucher field ${JSON.stringify(k)}`);
+      }
+    }
     if (voucher.version !== X402_VERSION) {
       return rejectPayment(402, "unsupported_x402_version", "Voucher version must be 2");
+    }
+    for (const skey of VOUCHER_STRING_KEYS) {
+      if (typeof voucher[skey] !== "string") {
+        return rejectPayment(402, "invalid_payment_signature", `voucher.${skey} must be a string`);
+      }
     }
 
     let payerPk;
@@ -1413,9 +1536,9 @@ export function createValunMiddleware(config) {
       payerPk = fromHex(voucher.payer, 33, { label: "voucher.payer", errFactory: makeError });
       assertSecp256k1Compressed(payerPk, "E_INVALID_HEADER", makeError);
       payerHex = toHex(payerPk);
-      vUrl = normalizeRequestUrl(String(voucher.url));
+      vUrl = normalizeRequestUrl(voucher.url);
       vAmount = parseAmount(voucher.amount, "voucher.amount");
-      if (typeof voucher.nonce !== "string" || !voucher.nonce) {
+      if (!voucher.nonce) {
         throw makeError("E_INVALID_HEADER", "voucher.nonce must be non-empty");
       }
       if (typeof voucher.seq !== "number" || !Number.isSafeInteger(voucher.seq) || voucher.seq < 0) {
@@ -1433,7 +1556,7 @@ export function createValunMiddleware(config) {
       return rejectPayment(402, err.errorReason ?? "invalid_payment_signature", err.message);
     }
 
-    const vMethod = String(voucher.method).toUpperCase();
+    const vMethod = voucher.method.toUpperCase();
     if (vUrl !== normUrl) {
       return rejectPayment(402, "quote_url_mismatch", "Voucher URL does not match request URL", payerHex);
     }
@@ -1442,7 +1565,7 @@ export function createValunMiddleware(config) {
     }
 
     const now = clock();
-    const quoteId = String(voucher.quoteId);
+    const quoteId = voucher.quoteId;
     const quote = quotes.get(quoteId);
     if (!quote) {
       if (now > voucher.expiresAt) return rejectPayment(402, "quote_expired", "Voucher has expired", payerHex);
@@ -1458,10 +1581,10 @@ export function createValunMiddleware(config) {
     if (vAmount !== quote.amount || vAmount !== routeCfg.price) {
       return rejectPayment(402, "quote_amount_mismatch", "Voucher amount mismatch", payerHex);
     }
-    if (String(voucher.asset) !== quote.asset || String(voucher.asset) !== routeCfg.asset) {
+    if (voucher.asset !== quote.asset || voucher.asset !== routeCfg.asset) {
       return rejectPayment(402, "quote_asset_mismatch", "Voucher asset mismatch", payerHex);
     }
-    if (String(voucher.payTo) !== quote.payTo || String(voucher.payTo) !== payTo) {
+    if (voucher.payTo !== quote.payTo || voucher.payTo !== payTo) {
       return rejectPayment(402, "quote_payto_mismatch", "Voucher payTo mismatch", payerHex);
     }
     if (!bytesEqualConstTime(vVaultId, vaultId)) {
@@ -1504,13 +1627,15 @@ export function createValunMiddleware(config) {
       }
       if (quorumPubkeyHex) {
         const curH = getCurrentHeight();
+        const expectedSubjectBytes = packMandateSubject57(payerPk, vMandateId16, parsedWarranty.payoutCap);
         const okW = verifyWarrantyHeader(effWarranty, quorumPubkeyHex, curH, {
           expectedVaultIdHex: vaultIdHex,
           expectedClaimantPubkeyHex: claimantPubkeyHex,
           expectedPredicateHashHex: predicateHashHex,
+          expectedSubjectBytes,
         });
         if (!okW) {
-          return rejectPayment(402, "invalid_warranty", "Warranty signature or expiry check failed", payerHex);
+          return rejectPayment(402, "invalid_warranty", "Warranty signature, expiry, or subject check failed", payerHex);
         }
       }
     }
@@ -1532,8 +1657,27 @@ export function createValunMiddleware(config) {
     if (ap2Raw !== null && typeof ap2Raw !== "string") {
       return rejectPayment(402, "invalid_ap2_mandate", "payload.ap2Mandate must be a string", payerHex);
     }
+    if (ap2Raw !== null && ap2Raw !== "" && !hasCustomVerify) {
+      // Fail closed on any non-empty AP2 mandate without an explicit verifyPayment hook.
+      // Empty string ("") is treated as absent to match Python X402NettedServer (`if ap2_raw:`)
+      // and hashes identically to null (sha256("")) inside voucherSigningMessage.
+      return rejectPayment(
+        402,
+        "invalid_ap2_mandate",
+        "payload.ap2Mandate verification requires an explicit verifyPayment callback",
+        payerHex,
+      );
+    }
     if (creditB64 !== null && typeof creditB64 !== "string") {
       return rejectPayment(402, "invalid_credit_proof", "payload.creditProof149 must be a string", payerHex);
+    }
+    if (creditB64 !== null && !hasCustomVerify) {
+      return rejectPayment(
+        402,
+        "invalid_credit_proof",
+        "payload.creditProof149 verification requires an explicit verifyPayment callback",
+        payerHex,
+      );
     }
 
     const vMsg = voucherSigningMessage(voucher, {
@@ -1586,7 +1730,11 @@ export function createValunMiddleware(config) {
 
     quote.used = true;
     seenSeqs.set(seqKey, receipt);
-    const txId = computeVoucherTxId(voucher);
+    const txId = computeVoucherTxId(voucher, {
+      warrantyHeader: effWarranty,
+      ap2Mandate: ap2Raw,
+      creditProofB64: creditB64,
+    });
     const warrantIdHex = parsedWarranty?.warrantIdHex ?? "";
     const respPayload = {
       x402Version: X402_VERSION,
@@ -1631,7 +1779,12 @@ export function createValunMiddleware(config) {
   middleware.buildPaymentRequired = (url, opts = {}) => {
     const normUrl = normalizeRequestUrl(url);
     const meth = String(opts.method ?? "POST").toUpperCase();
-    const entry = buildRouteEntry({ price: opts.price ?? defaultRoute?.price, ...opts }, defaults);
+    const entry = buildRouteEntry(
+      { price: opts.price ?? defaultRoute?.price, ...opts },
+      defaults,
+      hasCustomVerify,
+      "creditTierRequired",
+    );
     return buildChallenge(normUrl, meth, entry, opts.error ?? "Payment Required");
   };
 
