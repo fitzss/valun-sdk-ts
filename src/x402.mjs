@@ -242,7 +242,14 @@ export function normalizeRequestUrl(url) {
   if (scheme !== "http" && scheme !== "https") {
     throw makeError("E_INVALID_URL", `Unsupported URL scheme ${JSON.stringify(scheme)}`, "quote_url_mismatch");
   }
-  if (parsed.username || parsed.password) {
+  const schemeSep = trimmed.indexOf("://");
+  if (schemeSep === -1 || trimmed.slice(schemeSep + 3).startsWith("/")) {
+    throw makeError("E_INVALID_URL", "Request URL must use canonical scheme://host authority", "quote_url_mismatch");
+  }
+  const restAfterScheme = trimmed.slice(schemeSep + 3);
+  const authEnd = restAfterScheme.search(/[/?#]/);
+  const rawAuthority = authEnd === -1 ? restAfterScheme : restAfterScheme.slice(0, authEnd);
+  if (rawAuthority.includes("@") || parsed.username || parsed.password) {
     throw makeError("E_INVALID_URL", "Request URL must not include embedded credentials", "quote_url_mismatch");
   }
   let host = parsed.hostname.toLowerCase();
@@ -849,7 +856,11 @@ export function createValunFetch(options = {}) {
   const allowedNetworks = options.allowedNetworks ?? null;
   const allowedDomains = normalizeHostSet(options.allowedDomains);
   const allowedRedirectHosts = normalizeHostSet(options.allowedRedirectHosts);
-  const fetchImpl = options.fetchImpl ?? globalThis.fetch;
+  const rawFetch = options.fetchImpl ?? globalThis.fetch;
+  const fetchImpl =
+    typeof rawFetch === "function" && rawFetch === globalThis.fetch
+      ? rawFetch.bind(globalThis)
+      : rawFetch;
   if (typeof fetchImpl !== "function") {
     throw makeError("E_NO_FETCH", "Global fetch API is unavailable");
   }

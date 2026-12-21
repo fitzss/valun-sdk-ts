@@ -1,0 +1,18 @@
+{
+  "agent": "research-assistant",
+  "default_action": "DENY",
+  "allowed_tools": ["docs_search", "postgres_read"],
+  "sql_mode": "read_only",
+  "payment_client": {
+    "base_url": "https://api.docs.example/v1",
+    "followRedirects": false
+  },
+  "kill_switch": {
+    "enabled": true,
+    "endpoint": "http://127.0.0.1:8787/admin/kill"
+  },
+  "audit_log": {
+    "immutable": true,
+    "path": ".valun/audit.jsonl"
+  }
+}

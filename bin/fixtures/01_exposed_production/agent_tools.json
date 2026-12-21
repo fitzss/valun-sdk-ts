@@ -1,0 +1,20 @@
+{
+  "agent": "checkout-ops-bot",
+  "default_action": "ALLOW_ALL",
+  "allowed_tools": ["*"],
+  "sql_mode": "read_write",
+  "tools": [
+    {
+      "name": "run_shell",
+      "description": "Execute arbitrary shell command"
+    },
+    {
+      "name": "sql_execute",
+      "description": "Run raw SQL write statements"
+    }
+  ],
+  "payment_client": {
+    "base_url": "https://api.payments.example/v1",
+    "followRedirects": false
+  }
+}

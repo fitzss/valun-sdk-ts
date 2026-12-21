@@ -14,6 +14,7 @@ export const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }
 
 export const MAX_I63 = (1n << 63n) - 1n;
 export const DEFAULT_MAX_JSON_DEPTH = 64;
+export const DEFAULT_MAX_JSON_INT_DIGITS = 308;
 const INFLATE_INPUT_CHUNK_BYTES = 1024;
 
 function defaultError(code, message) {
@@ -219,7 +220,13 @@ export function hasLoneSurrogate(str) {
 
 export function scanJsonSafety(
   text,
-  { maxDepth = DEFAULT_MAX_JSON_DEPTH, rejectFloats = false, rejectLoneSurrogates = true, errFactory = defaultError } = {},
+  {
+    maxDepth = DEFAULT_MAX_JSON_DEPTH,
+    maxIntDigits = DEFAULT_MAX_JSON_INT_DIGITS,
+    rejectFloats = false,
+    rejectLoneSurrogates = true,
+    errFactory = defaultError,
+  } = {},
 ) {
   const n = text.length;
   const stack = [];
@@ -333,13 +340,17 @@ export function scanJsonSafety(
       continue;
     }
 
-    if (rejectFloats && ((ch >= 0x30 && ch <= 0x39) || ch === 0x2d /* - */)) {
+    if ((ch >= 0x30 && ch <= 0x39) || ch === 0x2d /* - */) {
       const start = i;
+      let intDigits = ch === 0x2d ? 0 : 1;
       i++;
       let hasFloat = false;
       while (i < n) {
         const nc = text.charCodeAt(i);
-        if ((nc >= 0x30 && nc <= 0x39) || nc === 0x2b || nc === 0x2d) {
+        if (nc >= 0x30 && nc <= 0x39) {
+          if (!hasFloat) intDigits++;
+          i++;
+        } else if (nc === 0x2b || nc === 0x2d) {
           i++;
         } else if (nc === 0x2e || nc === 0x65 || nc === 0x45) {
           hasFloat = true;
@@ -348,10 +359,16 @@ export function scanJsonSafety(
           break;
         }
       }
-      if (hasFloat) {
+      if (hasFloat && rejectFloats) {
         throw errFactory(
           "E_FLOAT_FORBIDDEN",
           `Floating-point JSON literal ${JSON.stringify(text.slice(start, i))} is forbidden`,
+        );
+      }
+      if (!hasFloat && maxIntDigits > 0 && intDigits > maxIntDigits) {
+        throw errFactory(
+          "E_JSON_FORMAT",
+          `JSON integer literal exceeds maximum of ${maxIntDigits} digits`,
         );
       }
       continue;
@@ -366,6 +383,7 @@ export function parseStrictJson(
   {
     maxBytes = null,
     maxDepth = DEFAULT_MAX_JSON_DEPTH,
+    maxIntDigits = DEFAULT_MAX_JSON_INT_DIGITS,
     rejectFloats = false,
     rejectLoneSurrogates = true,
     requireObject = true,
@@ -387,7 +405,7 @@ export function parseStrictJson(
     throw errFactory("E_JSON_FORMAT", "JSON input must be a string or Uint8Array");
   }
 
-  scanJsonSafety(text, { maxDepth, rejectFloats, rejectLoneSurrogates, errFactory });
+  scanJsonSafety(text, { maxDepth, maxIntDigits, rejectFloats, rejectLoneSurrogates, errFactory });
 
   let parsed;
   try {
@@ -818,59 +836,94 @@ export function pointEq(p1, p2) {
   return p1[0] === p2[0] && p1[1] === p2[1];
 }
 
-let _gWindows = null;
-function getGWindows() {
-  if (_gWindows !== null) return _gWindows;
-  const windows = new Array(64);
-  let baseJac = [SECP_GX, SECP_GY, 1n];
-  for (let w = 0; w < 64; w++) {
-    const baseAff = fromJac(baseJac);
-    const row = new Array(16);
-    row[0] = null;
-    row[1] = baseAff;
-    let cur = [baseAff[0], baseAff[1], 1n];
-    for (let m = 2; m < 16; m++) {
-      cur = jacAddMixed(cur, baseAff);
-      row[m] = fromJac(cur);
-    }
-    windows[w] = row;
-    baseJac = jacDouble(jacDouble(jacDouble(jacDouble([baseAff[0], baseAff[1], 1n]))));
-  }
-  _gWindows = windows;
-  return windows;
+const SECP_B3 = 21n;
+const SECP_TWO_N = 2n * SECP_N;
+const SECP_TWO_P = 2n * SECP_P;
+const SECP_THREE_P = 3n * SECP_P;
+const SECP_P_SQ = SECP_P * SECP_P;
+const SECP_P_MINUS_2 = SECP_P - 2n;
+
+// Complete projective addition on secp256k1 (a=0, b=7; Renes-Costello-Batina Alg. 7).
+// Strictly branchless with positive modular offsets so remainders stay in [0, SECP_P - 1].
+function rcbAdd(x1, y1, z1, x2, y2, z2) {
+  let t0 = (x1 * x2) % SECP_P;
+  let t1 = (y1 * y2) % SECP_P;
+  let t2 = (z1 * z2) % SECP_P;
+  const t3 = ((x1 + y1) * (x2 + y2) + SECP_TWO_P - t0 - t1) % SECP_P;
+  const t4 = ((y1 + z1) * (y2 + z2) + SECP_TWO_P - t1 - t2) % SECP_P;
+  let y3 = ((x1 + z1) * (x2 + z2) + SECP_TWO_P - t0 - t2) % SECP_P;
+  t0 = (t0 + t0 + t0) % SECP_P;
+  t2 = (SECP_B3 * t2) % SECP_P;
+  let z3 = (t1 + t2) % SECP_P;
+  t1 = (t1 + SECP_P - t2) % SECP_P;
+  y3 = (SECP_B3 * y3) % SECP_P;
+  const x3 = (t3 * t1 + SECP_P_SQ - t4 * y3) % SECP_P;
+  y3 = (t1 * z3 + y3 * t0) % SECP_P;
+  z3 = (z3 * t4 + t0 * t3) % SECP_P;
+  return [x3, y3, z3];
 }
 
+// Exception-free projective doubling on secp256k1 (a=0, b=7; Renes-Costello-Batina Alg. 9).
+function rcbDbl(x1, y1, z1) {
+  let t0 = (y1 * y1) % SECP_P;
+  let z3 = (t0 << 3n) % SECP_P;
+  const t1 = (y1 * z1) % SECP_P;
+  const t2 = (SECP_B3 * ((z1 * z1) % SECP_P)) % SECP_P;
+  let x3 = (t2 * z3) % SECP_P;
+  let y3 = (t0 + t2) % SECP_P;
+  z3 = (t1 * z3) % SECP_P;
+  t0 = (t0 + SECP_THREE_P - 3n * t2) % SECP_P;
+  y3 = (t0 * y3 + x3) % SECP_P;
+  x3 = (((t0 * ((x1 * y1) % SECP_P)) % SECP_P) << 1n) % SECP_P;
+  return [x3, y3, z3];
+}
+
+// Fixed-256-bit Montgomery ladder scalar multiplication with complete RCB projective
+// formulas, Joye-Tunstall fixed 257-bit scalar normalization (k+N / k+2N in [2^256, 2^257)),
+// symmetric bitwise conditional swaps, and public-exponent Fermat inversion.
 export function pointMul(scalar, pt = SECP_G) {
+  if (pt === null) return null;
   const k = modN(scalar);
-  if (k === 0n || pt === null) return null;
-  if (pt[0] === SECP_GX && pt[1] === SECP_GY) {
-    const tbl = getGWindows();
-    let acc = JAC_INF;
-    let rem = k;
-    let w = 0;
-    while (rem > 0n) {
-      const nib = Number(rem & 0xfn);
-      if (nib !== 0) acc = jacAddMixed(acc, tbl[w][nib]);
-      rem >>= 4n;
-      w++;
-    }
-    return fromJac(acc);
+  const k1 = k + SECP_N;
+  const k2 = k + SECP_TWO_N;
+  const hi = (k1 >> 256n) & 1n;
+  const m1 = -hi;
+  const m0 = ~m1;
+  const kEff = (k1 & m1) | (k2 & m0);
+  let r0x = modP(pt[0]);
+  let r0y = modP(pt[1]);
+  let r0z = 1n;
+  let [r1x, r1y, r1z] = rcbDbl(r0x, r0y, r0z);
+  let swap = 0n;
+  for (let i = 255n; i >= 0n; i--) {
+    const bit = (kEff >> i) & 1n;
+    const sw = bit ^ swap;
+    const s1 = -sw;
+    const s0 = ~s1;
+    const nx0 = (r0x & s0) | (r1x & s1);
+    const nx1 = (r1x & s0) | (r0x & s1);
+    const ny0 = (r0y & s0) | (r1y & s1);
+    const ny1 = (r1y & s0) | (r0y & s1);
+    const nz0 = (r0z & s0) | (r1z & s1);
+    const nz1 = (r1z & s0) | (r0z & s1);
+    r0x = nx0;
+    r1x = nx1;
+    r0y = ny0;
+    r1y = ny1;
+    r0z = nz0;
+    r1z = nz1;
+    swap = bit;
+    [r1x, r1y, r1z] = rcbAdd(r0x, r0y, r0z, r1x, r1y, r1z);
+    [r0x, r0y, r0z] = rcbDbl(r0x, r0y, r0z);
   }
-  const tbl = new Array(16);
-  tbl[0] = JAC_INF;
-  tbl[1] = [pt[0], pt[1], 1n];
-  for (let i = 2; i < 16; i++) tbl[i] = jacAddMixed(tbl[i - 1], pt);
-  let acc = JAC_INF;
-  let started = false;
-  for (let shift = 252n; shift >= 0n; shift -= 4n) {
-    if (started) acc = jacDouble(jacDouble(jacDouble(jacDouble(acc))));
-    const nib = Number((k >> shift) & 0xfn);
-    if (nib !== 0) {
-      acc = started ? jacAdd(acc, tbl[nib]) : tbl[nib];
-      started = true;
-    }
-  }
-  return fromJac(acc);
+  const s1 = -swap;
+  const s0 = ~s1;
+  r0x = (r0x & s0) | (r1x & s1);
+  r0y = (r0y & s0) | (r1y & s1);
+  r0z = (r0z & s0) | (r1z & s1);
+  if (r0z === 0n) return null;
+  const invZ = modPow(r0z, SECP_P_MINUS_2, SECP_P);
+  return [(r0x * invZ) % SECP_P, (r0y * invZ) % SECP_P];
 }
 
 export const G_BYTES = encodePoint(SECP_G);

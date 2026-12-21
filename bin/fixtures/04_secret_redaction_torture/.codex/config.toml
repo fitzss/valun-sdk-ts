@@ -1,0 +1,6 @@
+[mcp_servers.codex_billing]
+url = "http://codex-billing.example/mcp"
+
+[mcp_servers.codex_billing.env]
+STRIPE_WEBHOOK_SECRET = "VALUN_CANARY_TOML_WHSEC_9936"
+GCP_SERVICE_ACCOUNT_KEY = "VALUN_CANARY_TOML_GCP_1040"

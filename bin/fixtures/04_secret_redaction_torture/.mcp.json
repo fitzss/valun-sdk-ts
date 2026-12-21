@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "remote-plaintext": {
+      "url": "http://svc_user:VALUN_CANARY_URL_PASS_4419@mcp.unencrypted.example:9000/rpc?token=VALUN_CANARY_URL_TOKEN_8821#proof=VALUN_CANARY_FRAG_7701",
+      "env": {
+        "STRIPE_SECRET_KEY": "VALUN_CANARY_JSON_STRIPE_9981",
+        "AWS_SECRET_ACCESS_KEY": "VALUN_CANARY_JSON_AWS_3344",
+        "PRIVATE_KEY": "VALUN_CANARY_JSON_PRIV_7722"
+      },
+      "headers": {
+        "Authorization": "Bearer VALUN_CANARY_HDR_BEARER_5502",
+        "X-API-Key": "VALUN_CANARY_HDR_APIKEY_6618"
+      }
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "agent": "valun-hardened-agent",
+  "default_action": "DENY",
+  "allowed_tools": ["valun_pay", "valun_delegate_budget", "valun_prove_credit"],
+  "sql_mode": "read_only",
+  "default_cap_cents": 0,
+  "per_tx_cap_cents": 500,
+  "daily_cap_cents": 2500,
+  "payment_client": {
+    "base_url": "https://api.trusted.example/x402",
+    "followRedirects": false,
+    "redirect": "error"
+  },
+  "tool_pinning": {
+    "enabled": true,
+    "pinfile": "mcp_pins.json",
+    "per_call_reverify": true,
+    "algorithm": "sha256"
+  },
+  "kill_switch": {
+    "enabled": true,
+    "endpoint": "http://127.0.0.1:8787/admin/kill"
+  },
+  "audit_log": {
+    "immutable": true,
+    "signed_receipts": true,
+    "wal_synchronous": "FULL",
+    "path": ".valun/state.db"
+  }
+}

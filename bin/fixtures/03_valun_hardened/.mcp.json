@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "valun-proxy": {
+      "command": "python",
+      "args": ["-m", "valun_core.runtime_proxy", "--transport", "stdio"],
+      "env": {
+        "VALUN_PROFILE": "default",
+        "VALUN_STATE_DB": ".valun/state.db"
+      }
+    },
+    "valun-gateway": {
+      "url": "http://127.0.0.1:8787/mcp",
+      "headers": {
+        "MCP-Protocol-Version": "2026-07-28"
+      }
+    }
+  }
+}

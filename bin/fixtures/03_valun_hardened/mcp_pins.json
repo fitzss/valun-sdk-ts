@@ -1,0 +1,10 @@
+{
+  "schema": "valun-mcp-pinfile/1",
+  "canonicalization": "rfc8785-jcs",
+  "per_call_reverify": true,
+  "tools": {
+    "valun_pay": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "valun_delegate_budget": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "valun_prove_credit": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  }
+}

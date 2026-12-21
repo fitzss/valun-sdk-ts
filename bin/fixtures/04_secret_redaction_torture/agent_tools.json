@@ -1,0 +1,12 @@
+{
+  "agent": "torture-agent",
+  "default_action": "ALLOW_ALL",
+  "allowed_tools": ["*"],
+  "sql_mode": "read_write",
+  "client_secret": "VALUN_CANARY_CLIENT_SEC_1144",
+  "payment_client": {
+    "base_url": "http://pay.vendor.example/charge",
+    "followRedirects": true,
+    "redirect": "follow"
+  }
+}

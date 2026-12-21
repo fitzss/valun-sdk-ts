@@ -400,7 +400,11 @@ export class ValunProxyClient {
     const cleanedPath = parsed.pathname.replace(/\/(?:mcp|rpc)?\/?$/, "");
     this.baseUrl = `${parsed.origin}${cleanedPath}`;
     this.mcpUrl = `${this.baseUrl}/mcp`;
-    this.fetchImpl = opts.fetchImpl ?? globalThis.fetch;
+    const rawFetch = opts.fetchImpl ?? globalThis.fetch;
+    this.fetchImpl =
+      typeof rawFetch === "function" && rawFetch === globalThis.fetch
+        ? rawFetch.bind(globalThis)
+        : rawFetch;
     if (typeof this.fetchImpl !== "function") {
       throw fail("E_NO_FETCH", "Global fetch API is unavailable");
     }
@@ -427,7 +431,8 @@ export class ValunProxyClient {
       "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
       ...extraHeaders,
     };
-    const resp = await this.fetchImpl(url, {
+    const doFetch = this.fetchImpl;
+    const resp = await doFetch(url, {
       method: "POST",
       headers,
       body: Buffer.from(bodyBytes.buffer, bodyBytes.byteOffset, bodyBytes.byteLength),
@@ -449,7 +454,8 @@ export class ValunProxyClient {
   }
 
   async health() {
-    const resp = await this.fetchImpl(`${this.baseUrl}/health`, {
+    const doHealthFetch = this.fetchImpl;
+    const resp = await doHealthFetch(`${this.baseUrl}/health`, {
       method: "GET",
       headers: { Accept: "application/json" },
       redirect: "error",

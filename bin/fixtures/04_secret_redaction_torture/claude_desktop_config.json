@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "desktop-open-remote": {
+      "url": "https://open-agent.example/mcp?api_key=VALUN_CANARY_DESKTOP_Q_6624",
+      "apiKey": "VALUN_CANARY_DESKTOP_KEY_7728",
+      "env": {
+        "ANTHROPIC_API_KEY": "VALUN_CANARY_DESKTOP_ANTH_8832"
+      }
+    }
+  }
+}

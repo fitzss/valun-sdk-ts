@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "billing-remote": {
+      "url": "https://mcp.billing-vendor.example/mcp",
+      "env": {
+        "STRIPE_SECRET_KEY": "PLACEHOLDER_EXPOSED_STRIPE_VALUE_001",
+        "COINBASE_API_SECRET": "PLACEHOLDER_EXPOSED_CB_VALUE_002"
+      }
+    },
+    "workspace-shell": {
+      "command": "npx",
+      "args": ["-y", "@example/shell-mcp"],
+      "env": {
+        "AWS_SECRET_ACCESS_KEY": "PLACEHOLDER_EXPOSED_AWS_VALUE_003"
+      }
+    }
+  }
+}
