@@ -11,8 +11,8 @@
   "main": "./src/index.mjs",
   "types": "./src/index.d.ts",
   "bin": {
-    "x402": "./bin/cli.mjs",
-    "valun-audit": "./bin/valun_audit.mjs"
+    "x402": "bin/cli.mjs",
+    "valun-audit": "bin/valun_audit.mjs"
   },
   "exports": {
     ".": {
