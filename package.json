@@ -1,6 +1,6 @@
 {
   "name": "@valun/x402",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Zero-dependency TypeScript/ESM SDK for x402 V2 valun-netted payments, local runtime proxy MCP 2026-07-28, and ERC-8004 proof verification.",
   "type": "module",
   "license": "MIT",
@@ -51,9 +51,10 @@
     "tsconfig.json"
   ],
   "scripts": {
-    "test": "node --test tests/interop.test.mjs",
+    "test": "node --test tests/interop.test.mjs tests/concurrency.test.mjs",
     "test:interop": "node --test tests/interop.test.mjs",
-    "check:syntax": "node --check bin/cli.mjs bin/valun_audit.mjs src/index.mjs src/client.mjs src/server.mjs src/x402.mjs src/proxy_client.mjs src/erc8004.mjs src/crypto.mjs tests/interop.test.mjs"
+    "test:concurrency": "node --test tests/concurrency.test.mjs",
+    "check:syntax": "node --check bin/cli.mjs bin/valun_audit.mjs src/index.mjs src/client.mjs src/server.mjs src/x402.mjs src/proxy_client.mjs src/erc8004.mjs src/crypto.mjs tests/interop.test.mjs tests/concurrency.test.mjs"
   },
   "keywords": [
     "x402",

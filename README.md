@@ -1,4 +1,4 @@
-# `@valun/x402` (`1.2.1`)
+# `@valun/x402` (`1.2.2`)
 
 Zero-dependency TypeScript/ESM SDK for **Node 20+** (`engines.node: ">=20.0.0"`; verified on Node 20+ including Node 24) implementing:
 
@@ -6,7 +6,7 @@ Zero-dependency TypeScript/ESM SDK for **Node 20+** (`engines.node: ">=20.0.0"`;
 - **`ValunProxyClient`** for loopback MCP `2026-07-28` (`tools/call`, `server/discover`, `Mcp-Method`/`Mcp-Name`) and owner-signed `/admin/policy` updates against `valun-proxy`.
 - **`ERC-8004`** offline registration, `ValidationResponse`, and `#proof=v1z.` parser, inspector, and 4-gate verifier with a strict streaming raw-DEFLATE ceiling (`<= 131,072 B`) enforced before `JSON.parse()`.
 
-**Version:** `1.2.1` (pending final release sign-off; until published on npm, install from a local checkout path relative to your project folder).  
+**Version:** `1.2.2` (pending final release sign-off; until published on npm, install from a local checkout path relative to your project folder).  
 **Runtime dependencies:** `0` (`"dependencies": {}`, strictly Node 20+ built-ins + `BigInt`).
 
 ## Install
@@ -180,9 +180,10 @@ await assert.rejects(() => createValunFetch({ expectedAsset: "USD_CENTS", fetchI
 - **Immutable local limits:** `maxSpendSats` and `perTxMaxSats` on a `createValunFetch` instance are read-only and cannot be raised in place. To grant a higher local cap, construct a **new** `createValunFetch` client. For dynamic owner-signed policy grants (and out-of-process keys), use `valun-proxy` (`/admin/policy`).
 - **Effective per-tx cap:** `effectivePerTxMax = min(perTxMaxSats ?? maxSpendSats, maxSpendSats)`.
 - **Spend reservation:** `spentSats` is incremented before calling the proxy/signer and rolled back **only** if proxy authorization or signing throws before the retry request is sent. Once a retry request carrying `PAYMENT-SIGNATURE` is sent, `spentSats` remains committed even on HTTP `5xx` or dropped connections. Inspect with `client.getSpentSats()` and `client.getRemainingSats()`.
+- **SDK-owned `seq` allocation:** `createValunFetch` reserves a monotonic `seq` synchronously (`reserveSeq`) before any proxy or `signPayment` await, then passes that `seq` to `proxyClient.pay` and to custom `signPayment` hooks. A reserved `seq` is never recycled after failure; skipped values are harmless under the verifier's 64-seq `seen_mask`. Custom hooks must sign the provided `input.seq`.
 - **Signer resolution order** (after all pinning and cap checks pass):
-  1. `proxyClient` (or `proxyUrl`) — calls `valun-proxy` `valun_pay` with `executeHttp: false` (keys stay out of process).
-  2. `signPayment` — optional async hook `async (input) => ({ paymentSignatureHeader, warrantyHeader? })` (used if the proxy did not already return `payment_signature_header`).
+  1. `proxyClient` (or `proxyUrl`) — calls `valun-proxy` `valun_pay` with `executeHttp: false` (keys stay out of process) and the SDK-reserved `seq`.
+  2. `signPayment` — optional async hook `async (input) => ({ paymentSignatureHeader, warrantyHeader? })` (used if the proxy did not already return `payment_signature_header`). The SDK supplies `input.seq`.
   3. `agentSecretKey` **plus** `defaultMandateId16` — built-in in-process Schnorr signer (`signPaymentForRequirement`). Both options must be set.
   4. Otherwise throws **`E_NO_PAYMENT_SIGNER`**. Any non-`ValunX402Error` / non-`ValunProxyError` thrown inside signing is wrapped as **`E_SIGNING_FAILED`**.
 - **Unknown config keys:** `createValunFetch` fails closed and rejects unknown option keys with **`E_INVALID_CONFIG`**—a typo such as `signer` instead of `signPayment` throws immediately on construction instead of silently falling through to `E_NO_PAYMENT_SIGNER`.
@@ -355,7 +356,10 @@ console.log(verdict.ok, verdict.validationScore, verdict.caip10Subject);
 ## Running Live Cross-Language Interop Tests
 
 ```bash
+npm run check:syntax
+npm test
 VALUN_REPO_ROOT=/path/to/valun-core node --test tests/interop.test.mjs
+node --test tests/concurrency.test.mjs
 ```
 
 Or on PowerShell:
