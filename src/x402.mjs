@@ -57,6 +57,8 @@ export const WARRANT_HEADER_CHARS = 280;
 export const DEFAULT_PREDICATE_HASH_HEX =
   "7cbe79aab673d73c50a1e5b0d536ab8f491dd648cc6d4d7b1d48b9b3045db0c4";
 const DEFAULT_MANDATE_MAX_SEQ = 4;
+const SEQ_REPLAY_WINDOW = 64n;
+const SEQ_MASK64 = 0xffffffffffffffffn;
 
 const UNIT_LATTICE = 100_000n;
 const GRACE_BLOCKS = 2_160n;
@@ -882,6 +884,13 @@ export function createValunFetch(options = {}) {
 
   let spentSats = 0n;
   let localSeq = typeof options.seqStart === "number" ? options.seqStart : 1;
+  // SDK-owned seq allocator: read + increment with no await in between.
+  // A reserved seq is never recycled, including on signing/proxy failure.
+  const reserveSeq = () => {
+    const reserved = localSeq;
+    localSeq = reserved + 1;
+    return reserved;
+  };
 
   async function valunFetch(input, init = {}) {
     const reqUrlStr = input instanceof URL ? input.toString() : typeof input === "string" ? input : input?.url;
@@ -1038,6 +1047,8 @@ export function createValunFetch(options = {}) {
 
     // Reserve budget before awaiting async proxy/signing to close concurrent races.
     spentSats += amount;
+    // Reserve seq synchronously before any signing/proxy await so parallel callers cannot collide.
+    const reservedSeq = reserveSeq();
     let paymentSignatureHeader = null;
     let warrantyHeader = null;
     let proxyResult = null;
@@ -1052,6 +1063,7 @@ export function createValunFetch(options = {}) {
           method: currentMethod,
           paymentRequired: prHeader,
           executeHttp: false,
+          seq: reservedSeq,
         };
         if (proxyUnit !== undefined) payArgs.unit = proxyUnit;
         if (warrantId !== null) payArgs.warrantId = warrantId;
@@ -1082,11 +1094,11 @@ export function createValunFetch(options = {}) {
             method: currentMethod,
             amount,
             latticeScale: expectedLatticeScale,
+            seq: reservedSeq,
           });
           paymentSignatureHeader = signed.paymentSignatureHeader;
           warrantyHeader = signed.warrantyHeader ?? warrantyHeader ?? defaultWarrantyHeader;
         } else if (agentSecretKey !== null && defaultMandateId16 !== null) {
-          const candSeq = localSeq;
           const signed = signPaymentForRequirement(chosen, paymentRequired.resource, {
             agentSecretKey,
             url: currentUrl,
@@ -1095,12 +1107,11 @@ export function createValunFetch(options = {}) {
             warrantyHeader: warrantyHeader ?? defaultWarrantyHeader,
             ap2Mandate,
             creditProof149,
-            seq: candSeq,
+            seq: reservedSeq,
             latticeScale: expectedLatticeScale,
             allowedNetworks,
             now,
           });
-          localSeq = candSeq + 1;
           paymentSignatureHeader = signed.paymentSignatureHeader;
           warrantyHeader = signed.warrantyHeader;
         } else {
@@ -1328,7 +1339,8 @@ export function createValunMiddleware(config) {
 
   let quoteCounter = 1n;
   const quotes = new Map();
-  const seenSeqs = new Map();
+  // Per (payer, mandateId): O(1) 64-seq sliding window { maxSeq, mask, receipts }.
+  const seqWindows = new Map();
 
   function buildChallenge(normUrl, method, routeCfg, errorText = "Payment Required") {
     const now = clock();
@@ -1730,17 +1742,45 @@ export function createValunMiddleware(config) {
       }
     }
 
-    const seqKey = `${payerHex}:${toHex(vMandateId16)}:${voucher.seq}`;
-    const prev = seenSeqs.get(seqKey);
-    if (prev) {
-      if (prev.amount !== receipt.amount || prev.merchantId16Hex !== receipt.merchantId16Hex) {
-        return rejectPayment(409, "mandate_nonce_equivocation", "Conflicting receipt for already-used sequence number", payerHex);
+    const windowKey = `${payerHex}:${toHex(vMandateId16)}`;
+    const seq = BigInt(voucher.seq);
+    const fingerprint = { amount: receipt.amount, merchantId16Hex: receipt.merchantId16Hex };
+    let win = seqWindows.get(windowKey);
+    if (!win) {
+      win = { maxSeq: seq, mask: 1n, receipts: new Map([[seq, fingerprint]]) };
+      seqWindows.set(windowKey, win);
+    } else if (seq > win.maxSeq) {
+      const shift = seq - win.maxSeq;
+      if (shift >= SEQ_REPLAY_WINDOW) {
+        win.mask = 1n;
+        win.receipts.clear();
+      } else {
+        win.mask = ((win.mask << shift) & SEQ_MASK64) | 1n;
+        const minKeep = seq - (SEQ_REPLAY_WINDOW - 1n);
+        for (const oldSeq of win.receipts.keys()) {
+          if (oldSeq < minKeep) win.receipts.delete(oldSeq);
+        }
       }
-      return rejectPayment(402, "nonce_replay", "Duplicate receipt replay for sequence number", payerHex);
+      win.maxSeq = seq;
+      win.receipts.set(seq, fingerprint);
+    } else {
+      const age = win.maxSeq - seq;
+      if (age >= SEQ_REPLAY_WINDOW) {
+        return rejectPayment(402, "nonce_replay", "Sequence number is older than the 64-seq replay window", payerHex);
+      }
+      const bit = 1n << age;
+      if ((win.mask & bit) !== 0n) {
+        const prev = win.receipts.get(seq);
+        if (prev && (prev.amount !== receipt.amount || prev.merchantId16Hex !== receipt.merchantId16Hex)) {
+          return rejectPayment(409, "mandate_nonce_equivocation", "Conflicting receipt for already-used sequence number", payerHex);
+        }
+        return rejectPayment(402, "nonce_replay", "Duplicate receipt replay for sequence number", payerHex);
+      }
+      win.mask |= bit;
+      win.receipts.set(seq, fingerprint);
     }
 
     quote.used = true;
-    seenSeqs.set(seqKey, receipt);
     const txId = computeVoucherTxId(voucher, {
       warrantyHeader: effWarranty,
       ap2Mandate: ap2Raw,

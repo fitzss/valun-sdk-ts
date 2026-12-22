@@ -171,6 +171,8 @@ export interface SignPaymentHookInput {
   method: string;
   amount: bigint;
   latticeScale: bigint;
+  /** SDK-reserved monotonic sequence number. Hooks must sign this exact `seq`. */
+  seq: number;
 }
 
 export interface PaymentEvent {
@@ -216,10 +218,18 @@ export interface ValunFetchOptions {
   agentSecretKey?: SecretKeyInput;
   defaultWarrantyHeader?: string;
   defaultMandateId16?: Uint8Array | string;
+  /**
+   * First SDK-owned `seq` reserved by this fetch instance (default `1`).
+   * Allocation is synchronous; a reserved `seq` is never recycled after failure.
+   */
   seqStart?: number;
   requirePaymentResponse?: boolean;
   fetchImpl?: typeof fetch;
   clock?: () => number;
+  /**
+   * Optional async signer. The SDK reserves `input.seq` before awaiting this hook;
+   * the hook must sign that exact sequence number.
+   */
   signPayment?: (
     input: SignPaymentHookInput,
   ) => Promise<{ paymentSignatureHeader: string; warrantyHeader?: string | null }>;
